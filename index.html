@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon-192.png">
+<title>QR 스캐너</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: #000; color: #fff; font: 16px/1.4 system-ui, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #panel { position: fixed; left: 0; right: 0; bottom: 0; padding: 14px 16px calc(14px + env(safe-area-inset-bottom)); background: rgba(0, 0, 0, .72); }
+  #status { font-size: 18px; font-weight: 700; }
+  #status.ok { color: #4ade80; }
+  #status.skip { color: #fbbf24; }
+  #status.err { color: #f87171; }
+  #preview { margin-top: 6px; max-height: 4.2em; overflow: hidden; font: 13px/1.4 monospace; color: #d1d5db; word-break: break-all; white-space: pre-wrap; }
+  #preview:empty { display: none; }
+  button { display: block; width: 100%; height: 52px; margin-top: 10px; border: 0; border-radius: 10px; background: #2563eb; color: #fff; font: inherit; font-weight: 700; }
+  button[hidden] { display: none; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<div id="panel">
+  <div id="status">카메라 준비 중</div>
+  <div id="preview"></div>
+  <button id="copyBtn" type="button" hidden>탭해서 복사</button>
+  <button id="startBtn" type="button" hidden>카메라 시작</button>
+</div>
+
+<script src="./pako.min.js"></script>
+<script src="./jsQR.js"></script>
+<script>/* PMKN QR 전송 프로토콜(QX1) — 생성기와 스캐너가 반드시 같은 코드를 써야 함.
+   QR 1장 = 헤더 17자 + 본문. 전부 QR 영숫자(Alphanumeric) 모드 문자만 사용.
+   헤더: "QX1" + 모드(1: R=원문, Z=압축) + 해시(7) + 순번(3) + 전체장수(3) */
+const QRX = (() => {
+  const B45 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+  const MAGIC = 'QX1';
+  const HEADER_LEN = 17;
+  /* NOTE QR 1장당 본문 글자 수. 800자 ≒ 원본 약 533바이트. 화면 인식이 잘 안되면 이 값을 줄이면 됨 */
+  const PAYLOAD_CHARS = 800;
+  const MAX_PARTS = 999;
+  const PART_PATTERN = /^QX1([RZ])([0-9A-Z]{7})(\d{3})(\d{3})([0-9A-Z $%*+\-./:]+)$/;
+
+  /* NOTE RFC 9285 base45 — 2바이트를 3글자로 바꿔서 QR 영숫자 모드에 그대로 실음(오버헤드 약 3%) */
+  const base45Encode = (bytes) => {
+    const out = [];
+    for (let offset = 0; offset < bytes.length; offset += 2) {
+      if (offset + 1 < bytes.length) {
+        const pair = bytes[offset] * 256 + bytes[offset + 1];
+        out.push(B45[pair % 45], B45[Math.floor(pair / 45) % 45], B45[Math.floor(pair / 2025)]);
+      } else {
+        const single = bytes[offset];
+        out.push(B45[single % 45], B45[Math.floor(single / 45)]);
+      }
+    }
+    return out.join('');
+  };
+
+  const base45Decode = (text) => {
+    if (text.length % 3 === 1) throw new Error('base45 길이 오류');
+    const out = new Uint8Array(Math.floor(text.length / 3) * 2 + (text.length % 3 === 2 ? 1 : 0));
+    let outPos = 0;
+    for (let charPos = 0; charPos < text.length; charPos += 3) {
+      const first = B45.indexOf(text[charPos]);
+      const second = B45.indexOf(text[charPos + 1]);
+      if (first < 0 || second < 0) throw new Error('base45 문자 오류');
+      if (charPos + 2 < text.length) {
+        const third = B45.indexOf(text[charPos + 2]);
+        if (third < 0) throw new Error('base45 문자 오류');
+        const pair = first + second * 45 + third * 2025;
+        if (pair > 65535) throw new Error('base45 값 오류');
+        out[outPos++] = pair >> 8;
+        out[outPos++] = pair & 255;
+      } else {
+        const single = first + second * 45;
+        if (single > 255) throw new Error('base45 값 오류');
+        out[outPos++] = single;
+      }
+    }
+    return out;
+  };
+
+  /* NOTE FNV-1a 32bit — 같은 문자열이면 항상 같은 값. 묶음 식별 + 복원 후 무결성 검사에 사용 */
+  const hashBytes = (bytes) => {
+    let hash = 0x811c9dc5;
+    for (let bytePos = 0; bytePos < bytes.length; bytePos++) {
+      hash ^= bytes[bytePos];
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return hash.toString(36).toUpperCase().padStart(7, '0');
+  };
+
+  const pad3 = (num) => String(num).padStart(3, '0');
+
+  /* PMKN 문자열 -> QR에 넣을 문자열 배열. 압축본이 원문보다 작을 때만 압축(Z), 아니면 원문(R) */
+  const encode = (text) => {
+    const raw = new TextEncoder().encode(text);
+    const deflated = pako.deflateRaw(raw, { level: 9 });
+    const mode = deflated.length < raw.length ? 'Z' : 'R';
+    const body = base45Encode(mode === 'Z' ? deflated : raw);
+    const total = Math.ceil(body.length / PAYLOAD_CHARS);
+    if (total > MAX_PARTS) throw new Error(`문자열이 너무 김 (QR ${total}장, 최대 ${MAX_PARTS}장)`);
+    const sid = hashBytes(raw);
+    const parts = [];
+    for (let partNo = 1; partNo <= total; partNo++) {
+      const piece = body.slice((partNo - 1) * PAYLOAD_CHARS, partNo * PAYLOAD_CHARS);
+      parts.push(`${MAGIC}${mode}${sid}${pad3(partNo)}${pad3(total)}${piece}`);
+    }
+    return { parts, mode, sid, rawBytes: raw.length, packedBytes: mode === 'Z' ? deflated.length : raw.length };
+  };
+
+  /* NOTE 우리 QR이 아니면 null */
+  const parse = (qrText) => {
+    if (typeof qrText !== 'string' || qrText.length <= HEADER_LEN) return null;
+    const match = PART_PATTERN.exec(qrText);
+    if (!match) return null;
+    const partNo = Number(match[3]);
+    const total = Number(match[4]);
+    if (partNo < 1 || total < 1 || partNo > total) return null;
+    return { mode: match[1], sid: match[2], partNo, total, piece: match[5] };
+  };
+
+  /* PMKN 모인 조각 -> 원래 문자열. 해시가 안 맞으면 예외(잘못 읽힌 QR이 섞인 것) */
+  const decode = (mode, sid, pieces) => {
+    const packed = base45Decode(pieces.join(''));
+    const raw = mode === 'Z' ? pako.inflateRaw(packed) : packed;
+    if (hashBytes(raw) !== sid) throw new Error('해시 불일치');
+    return new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  };
+
+  return { encode, parse, decode, base45Encode, base45Decode, hashBytes, PAYLOAD_CHARS, HEADER_LEN };
+})();
+
+if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
+</script>
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const statusEl = document.getElementById('status');
+  const previewEl = document.getElementById('preview');
+  const copyBtn = document.getElementById('copyBtn');
+  const startBtn = document.getElementById('startBtn');
+
+  const LAST_KEY = 'qrx:lastCopied';
+  const MAX_SESSIONS = 30;
+  /* NOTE jsQR(대체 엔진)용 프레임 최대 변 길이. 키우면 촘촘한 QR 인식률↑, 속도↓ */
+  const FALLBACK_MAX_SIDE = 1280;
+
+  /* PMKN 직전에 복사한 문자열. 이것과 완전히 같은 문자열은 자동 복사하지 않음(앱을 껐다 켜도 유지) */
+  let lastCopied = null;
+  try { lastCopied = localStorage.getItem(LAST_KEY); } catch (err) { /* NOTE 저장소를 못 쓰면 메모리로만 비교 */ }
+
+  const sessions = new Map();
+  let pendingText = null;
+  let stream = null;
+  let detector = null;
+  let wakeLock = null;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  const setStatus = (text, kind) => {
+    if (statusEl.textContent !== text) statusEl.textContent = text;
+    statusEl.className = kind || '';
+  };
+
+  const charCount = (text) => Array.from(text).length;
+
+  /* PMKN 조각을 묶음(같은 문자열에서 나온 QR들)에 넣고, 다 모이면 원문으로 복원 */
+  const addPart = (part) => {
+    const key = `${part.sid}${part.total}${part.mode}`;
+    let session = sessions.get(key);
+    if (!session) {
+      session = { key, mode: part.mode, sid: part.sid, total: part.total, pieces: new Array(part.total), have: 0, text: null, copiedHere: false };
+      sessions.set(key, session);
+      if (sessions.size > MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
+    }
+    if (session.pieces[part.partNo - 1] === undefined) {
+      session.pieces[part.partNo - 1] = part.piece;
+      session.have++;
+    }
+    if (session.text === null && session.have === session.total) {
+      try {
+        session.text = QRX.decode(session.mode, session.sid, session.pieces);
+      } catch (err) {
+        /* NOTE 잘못 읽힌 조각이 섞인 경우 — 묶음을 버리고 처음부터 다시 모음 */
+        sessions.delete(key);
+        return null;
+      }
+    }
+    return session;
+  };
+
+  const showCopied = (text) => {
+    pendingText = null;
+    copyBtn.hidden = true;
+    previewEl.textContent = text.slice(0, 300);
+    setStatus(`복사 완료 · ${charCount(text)}자`, 'ok');
+    if (navigator.vibrate) navigator.vibrate(80);
+  };
+
+  const copyText = async (text, session) => {
+    /* PMKN 클립보드 쓰기 전에 먼저 기록 — 다음 프레임에서 같은 문자열이 또 복사되는 것을 차단 */
+    lastCopied = text;
+    session.copiedHere = true;
+    try { localStorage.setItem(LAST_KEY, text); } catch (err) { /* NOTE 용량 초과 등은 무시 */ }
+    try {
+      await navigator.clipboard.writeText(text);
+      showCopied(text);
+    } catch (err) {
+      /* NOTE 브라우저가 자동 복사를 막은 경우 — 버튼 한 번 탭으로 복사 */
+      pendingText = text;
+      previewEl.textContent = text.slice(0, 300);
+      copyBtn.hidden = false;
+      setStatus('자동 복사가 막힘 — 아래 버튼 탭', 'err');
+    }
+  };
+
+  copyBtn.addEventListener('click', async () => {
+    if (pendingText === null) return;
+    const text = pendingText;
+    try {
+      await navigator.clipboard.writeText(text);
+      showCopied(text);
+    } catch (err) {
+      const helper = document.createElement('textarea');
+      helper.value = text;
+      document.body.appendChild(helper);
+      helper.select();
+      const done = document.execCommand('copy');
+      helper.remove();
+      if (done) showCopied(text);
+      else setStatus('복사 실패', 'err');
+    }
+  });
+
+  /* PMKN 한 프레임에서 읽힌 QR들 처리. 화면 중앙에 가장 가까운 QR의 묶음만 복사 대상으로 봄 */
+  const handleCodes = (codes, frameW, frameH) => {
+    let nearest = null;
+    for (const code of codes) {
+      const part = QRX.parse(code.text);
+      if (!part) continue;
+      const session = addPart(part);
+      if (!session) { setStatus('읽기 오류 — 다시 비춰줘', 'err'); continue; }
+      const dist = Math.hypot(code.cx - frameW / 2, code.cy - frameH / 2);
+      if (!nearest || dist < nearest.dist) nearest = { session, dist };
+    }
+    if (!nearest) return;
+    const session = nearest.session;
+    if (session.text === null) {
+      setStatus(`수집 중 ${session.have}/${session.total}`, '');
+      return;
+    }
+    if (session.text === lastCopied) {
+      if (pendingText !== null) return;
+      if (session.copiedHere) setStatus(`복사 완료 · ${charCount(session.text)}자`, 'ok');
+      else setStatus('이전과 같은 문자열 — 복사 안 함', 'skip');
+      return;
+    }
+    copyText(session.text, session);
+  };
+
+  const scanWithNative = async () => {
+    const found = await detector.detect(video);
+    return found.map((item) => ({
+      text: item.rawValue,
+      cx: item.boundingBox.x + item.boundingBox.width / 2,
+      cy: item.boundingBox.y + item.boundingBox.height / 2,
+    }));
+  };
+
+  const scanWithJsQr = () => {
+    const scale = Math.min(1, FALLBACK_MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
+    const width = Math.round(video.videoWidth * scale);
+    const height = Math.round(video.videoHeight * scale);
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+    ctx.drawImage(video, 0, 0, width, height);
+    const image = ctx.getImageData(0, 0, width, height);
+    const hit = jsQR(image.data, width, height, { inversionAttempts: 'dontInvert' });
+    if (!hit) return [];
+    const loc = hit.location;
+    return [{
+      text: hit.data,
+      cx: (loc.topLeftCorner.x + loc.bottomRightCorner.x) / 2 / scale,
+      cy: (loc.topLeftCorner.y + loc.bottomRightCorner.y) / 2 / scale,
+    }];
+  };
+
+  const loop = async () => {
+    if (!document.hidden && video.readyState >= 2 && video.videoWidth > 0) {
+      try {
+        let codes;
+        if (detector) {
+          try {
+            codes = await scanWithNative();
+          } catch (err) {
+            /* NOTE 기기 내장 인식기가 실패하면 이후로는 jsQR만 사용 */
+            detector = null;
+            codes = scanWithJsQr();
+          }
+        } else {
+          codes = scanWithJsQr();
+        }
+        handleCodes(codes, video.videoWidth, video.videoHeight);
+      } catch (err) { /* NOTE 프레임 한 장 실패는 무시하고 다음 프레임으로 */ }
+    }
+    setTimeout(loop, detector ? 60 : 30);
+  };
+
+  const keepAwake = async () => {
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) { /* HIT 화면 꺼짐 방지는 선택 기능 */ }
+  };
+
+  const startCamera = async () => {
+    startBtn.hidden = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+      });
+      video.srcObject = stream;
+      await video.play();
+      const track = stream.getVideoTracks()[0];
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('continuous')) {
+        track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+      }
+      setStatus('QR을 비춰줘', '');
+      keepAwake();
+    } catch (err) {
+      setStatus(`카메라를 열 수 없음 (${err.name})`, 'err');
+      startBtn.hidden = false;
+    }
+  };
+
+  startBtn.addEventListener('click', startCamera);
+
+  /* NOTE 다른 앱에 갔다가 돌아오면 카메라가 끊겨 있을 수 있어서 다시 켬 */
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    const track = stream ? stream.getVideoTracks()[0] : null;
+    if (!track || track.readyState === 'ended') startCamera();
+    else keepAwake();
+  });
+
+  const init = async () => {
+    /* PMKN 안드로이드 크롬 내장 인식기(BarcodeDetector)가 있으면 그걸 쓰고, 없으면 jsQR로 대체 */
+    if ('BarcodeDetector' in window) {
+      try {
+        const formats = await BarcodeDetector.getSupportedFormats();
+        if (formats.includes('qr_code')) detector = new BarcodeDetector({ formats: ['qr_code'] });
+      } catch (err) { detector = null; }
+    }
+    await startCamera();
+    loop();
+  };
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  init();
+})();
+</script>
+</body>
+</html>
