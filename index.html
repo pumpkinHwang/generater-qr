@@ -194,12 +194,30 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     return session;
   };
 
+  /* NOTE 복사 완료 화면을 보여주는 시간(ms). 이 시간이 지나면 처음 스캔 상태로 돌아감 */
+  const DONE_HOLD_MS = 1500;
+  let resetTimer = null;
+
+  /* PMKN 복사까지 끝난 뒤 처음 상태("QR을 비춰줘")로 복귀. 아직 덜 모은 묶음은 그대로 둠 */
+  const resetToReady = () => {
+    resetTimer = null;
+    for (const [key, session] of sessions) {
+      if (session.text !== null) sessions.delete(key);
+    }
+    pendingText = null;
+    copyBtn.hidden = true;
+    previewEl.textContent = '';
+    setStatus('QR을 비춰줘', '');
+  };
+
   const showCopied = (text) => {
     pendingText = null;
     copyBtn.hidden = true;
     previewEl.textContent = text.slice(0, 300);
     setStatus(`복사 완료 · ${charCount(text)}자`, 'ok');
     if (navigator.vibrate) navigator.vibrate(80);
+    clearTimeout(resetTimer);
+    resetTimer = setTimeout(resetToReady, DONE_HOLD_MS);
   };
 
   const copyText = async (text, session) => {
@@ -251,6 +269,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     if (!nearest) return;
     const session = nearest.session;
     if (session.text === null) {
+      /* NOTE 다음 묶음을 모으기 시작하면 '처음 상태로 복귀' 예약은 취소 */
+      clearTimeout(resetTimer);
+      resetTimer = null;
+      previewEl.textContent = '';
       setStatus(`수집 중 ${session.have}/${session.total}`, '');
       return;
     }
