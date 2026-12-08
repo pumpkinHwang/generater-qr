@@ -1,5 +1,5 @@
 /* PMKN 파일을 수정해서 다시 올릴 때는 이 버전 문자열을 바꿔야 폰에 새 버전이 반영됨 */
-const CACHE_NAME = 'qr-scanner-v3';
+const CACHE_NAME = 'qr-scanner-v4';
 const ASSETS = [
   './',
   './index.html',

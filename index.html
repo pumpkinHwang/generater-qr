@@ -25,7 +25,7 @@
 <body>
 <video id="video" playsinline muted autoplay></video>
 <div id="panel">
-  <div id="status">카메라 준비 중</div>
+  <div id="status">펌킨, 전투 준비중</div>
   <div id="preview"></div>
   <button id="copyBtn" type="button" hidden>탭해서 복사</button>
   <button id="startBtn" type="button" hidden>카메라 시작</button>
@@ -150,8 +150,13 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
   /* NOTE jsQR(대체 엔진)용 프레임 최대 변 길이. 키우면 촘촘한 QR 인식률↑, 속도↓ */
   const FALLBACK_MAX_SIDE = 1280;
 
-  const STATUS_INIT = '카메라 준비 중';
-  const STATUS_READY = 'QR을 비춰줘';
+  /* NOTE 상태 문구 — 사용자가 정한 전투 문구 4종 */
+  const STATUS_READY = '펌킨, 전투 준비중';   /* QR을 읽을 준비 중(앱 첫 상태·복귀 후) */
+  const STATUS_DONE = '펌킨, 전투 완료';      /* QR을 다 읽은 순간(복사 시도 직전) */
+  const STATUS_WIN = '펌킨, 전투 승리';       /* 자동·수동 복사 성공 */
+  const STATUS_LOSE = '펌킨, 전투 패배';      /* 자동 복사 실패 — 수동 복사 필요 */
+  /* NOTE 카메라를 여는 중에도 같은 '준비중' 문구 사용 */
+  const STATUS_INIT = STATUS_READY;
   /* NOTE 복사 완료 화면을 보여주는 시간(ms). 이 시간이 지나면 앱을 처음 열었을 때와 같은 상태로 되돌림 */
   const DONE_HOLD_MS = 1500;
   /* NOTE 클립보드 쓰기가 응답하지 않을 때 수동 복사 버튼으로 넘어가는 시간(ms) */
@@ -173,6 +178,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
   const copiedSids = new Map();
   const RECOPY_QUIET_MS = 10000;
   let pendingText = null;
+  /* NOTE 클립보드 쓰기가 진행 중인지 — 그동안 '전투 완료' 문구를 유지 */
+  let copyInFlight = false;
   let stream = null;
   let detector = null;
   let wakeLock = null;
@@ -191,8 +198,6 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     if (statusEl.textContent !== text) statusEl.textContent = text;
     statusEl.className = kind || '';
   };
-
-  const charCount = (text) => Array.from(text).length;
 
   /* NOTE 응답이 없는 작업(클립보드·인식기)에 매달리지 않도록 시간 제한을 걸어 기다림 */
   const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
@@ -232,7 +237,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     pendingText = null;
     copyBtn.hidden = true;
     previewEl.textContent = text.slice(0, 300);
-    setStatus(`복사 완료 · ${charCount(text)}자`, 'ok');
+    setStatus(STATUS_WIN, 'ok');
     if (navigator.vibrate) navigator.vibrate(80);
     clearTimeout(resetTimer);
     resetTimer = setTimeout(resetToInitial, DONE_HOLD_MS);
@@ -245,15 +250,22 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     copiedSids.set(session.sid, Date.now());
     if (copiedSids.size > 20) copiedSids.delete(copiedSids.keys().next().value);
     try { localStorage.setItem(LAST_KEY, text); } catch (err) { /* NOTE 용량 초과 등은 무시 */ }
+    /* NOTE 다 읽은 순간 먼저 '전투 완료'를 띄우고, 비동기 복사 결과에 따라 승리/패배로 이어감 */
+    copyInFlight = true;
+    clearTimeout(resetTimer);
+    resetTimer = null;
+    previewEl.textContent = text.slice(0, 300);
+    setStatus(STATUS_DONE, '');
     try {
       await withTimeout(navigator.clipboard.writeText(text), COPY_TIMEOUT_MS);
+      copyInFlight = false;
       showCopied(text);
     } catch (err) {
+      copyInFlight = false;
       /* NOTE 브라우저가 자동 복사를 막았거나 응답이 없음 — 버튼 한 번 탭으로 복사 */
       pendingText = text;
-      previewEl.textContent = text.slice(0, 300);
       copyBtn.hidden = false;
-      setStatus('자동 복사가 막힘 — 아래 버튼 탭', 'err');
+      setStatus(STATUS_LOSE, 'err');
     }
   };
 
@@ -284,10 +296,12 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     }
     if (session.text === lastCopied) {
       if (pendingText !== null) return;
-      if (session.copiedHere) setStatus(`복사 완료 · ${charCount(session.text)}자`, 'ok');
+      if (session.copiedHere) setStatus(STATUS_WIN, 'ok');
       else setStatus('이전과 같은 문자열 — 복사 안 함', 'skip');
       return;
     }
+    /* NOTE 복사가 끝날 때까지(승리/패배 결정 전)는 상태 문구를 건드리지 않음 */
+    if (copyInFlight) return;
     copyText(session.text, session);
   };
 
