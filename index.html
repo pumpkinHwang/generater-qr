@@ -150,15 +150,40 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
   /* NOTE jsQR(대체 엔진)용 프레임 최대 변 길이. 키우면 촘촘한 QR 인식률↑, 속도↓ */
   const FALLBACK_MAX_SIDE = 1280;
 
+  const STATUS_INIT = '카메라 준비 중';
+  const STATUS_READY = 'QR을 비춰줘';
+  /* NOTE 복사 완료 화면을 보여주는 시간(ms). 이 시간이 지나면 앱을 처음 열었을 때와 같은 상태로 되돌림 */
+  const DONE_HOLD_MS = 1500;
+  /* NOTE 클립보드 쓰기가 응답하지 않을 때 수동 복사 버튼으로 넘어가는 시간(ms) */
+  const COPY_TIMEOUT_MS = 2500;
+  /* NOTE 기기 내장 인식기 한 프레임 최대 대기(ms). 응답이 없으면 그 프레임은 jsQR로 처리 */
+  const FRAME_TIMEOUT_MS = 1500;
+  /* NOTE 이 시간 안에 프레임을 한 장도 못 읽었으면 카메라가 멈춘 것으로 보고 다시 연다 */
+  const FRAME_STALE_MS = 2500;
+  /* NOTE 카메라 자동 재시작을 너무 자주 하지 않도록 */
+  const RESTART_MIN_GAP_MS = 5000;
+
   /* PMKN 직전에 복사한 문자열. 이것과 완전히 같은 문자열은 자동 복사하지 않음(앱을 껐다 켜도 유지) */
   let lastCopied = null;
   try { lastCopied = localStorage.getItem(LAST_KEY); } catch (err) { /* NOTE 저장소를 못 쓰면 메모리로만 비교 */ }
 
   const sessions = new Map();
+  /* NOTE 방금 복사한 묶음의 sid → 복사 시각. 화면에 그 QR이 그대로 남아 있어도
+     같은 묶음을 다시 모으지 않아 '수집 중'이나 '이전과 같은 문자열'로 초기 상태를 덮지 않음 */
+  const copiedSids = new Map();
+  const RECOPY_QUIET_MS = 10000;
   let pendingText = null;
   let stream = null;
   let detector = null;
   let wakeLock = null;
+  let resetTimer = null;
+  let starting = false;
+  /* NOTE 스캔 루프 세대. 초기 상태로 되돌릴 때 증가시켜 돌고 있던 루프를 끝냄 */
+  let scanGeneration = 0;
+  /* NOTE 마지막으로 화면에서 프레임을 읽어낸 시각(카메라가 살아 있는지 판단) */
+  let lastFrameAt = 0;
+  let lastRestartAt = 0;
+  let nativeTimeouts = 0;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
@@ -168,6 +193,15 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
   };
 
   const charCount = (text) => Array.from(text).length;
+
+  /* NOTE 응답이 없는 작업(클립보드·인식기)에 매달리지 않도록 시간 제한을 걸어 기다림 */
+  const withTimeout = (promise, ms) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('시간 초과')), ms);
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
 
   /* PMKN 조각을 묶음(같은 문자열에서 나온 QR들)에 넣고, 다 모이면 원문으로 복원 */
   const addPart = (part) => {
@@ -194,22 +228,6 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     return session;
   };
 
-  /* NOTE 복사 완료 화면을 보여주는 시간(ms). 이 시간이 지나면 처음 스캔 상태로 돌아감 */
-  const DONE_HOLD_MS = 1500;
-  let resetTimer = null;
-
-  /* PMKN 복사까지 끝난 뒤 처음 상태("QR을 비춰줘")로 복귀. 아직 덜 모은 묶음은 그대로 둠 */
-  const resetToReady = () => {
-    resetTimer = null;
-    for (const [key, session] of sessions) {
-      if (session.text !== null) sessions.delete(key);
-    }
-    pendingText = null;
-    copyBtn.hidden = true;
-    previewEl.textContent = '';
-    setStatus('QR을 비춰줘', '');
-  };
-
   const showCopied = (text) => {
     pendingText = null;
     copyBtn.hidden = true;
@@ -217,19 +235,21 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     setStatus(`복사 완료 · ${charCount(text)}자`, 'ok');
     if (navigator.vibrate) navigator.vibrate(80);
     clearTimeout(resetTimer);
-    resetTimer = setTimeout(resetToReady, DONE_HOLD_MS);
+    resetTimer = setTimeout(resetToInitial, DONE_HOLD_MS);
   };
 
   const copyText = async (text, session) => {
     /* PMKN 클립보드 쓰기 전에 먼저 기록 — 다음 프레임에서 같은 문자열이 또 복사되는 것을 차단 */
     lastCopied = text;
     session.copiedHere = true;
+    copiedSids.set(session.sid, Date.now());
+    if (copiedSids.size > 20) copiedSids.delete(copiedSids.keys().next().value);
     try { localStorage.setItem(LAST_KEY, text); } catch (err) { /* NOTE 용량 초과 등은 무시 */ }
     try {
-      await navigator.clipboard.writeText(text);
+      await withTimeout(navigator.clipboard.writeText(text), COPY_TIMEOUT_MS);
       showCopied(text);
     } catch (err) {
-      /* NOTE 브라우저가 자동 복사를 막은 경우 — 버튼 한 번 탭으로 복사 */
+      /* NOTE 브라우저가 자동 복사를 막았거나 응답이 없음 — 버튼 한 번 탭으로 복사 */
       pendingText = text;
       previewEl.textContent = text.slice(0, 300);
       copyBtn.hidden = false;
@@ -237,30 +257,14 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     }
   };
 
-  copyBtn.addEventListener('click', async () => {
-    if (pendingText === null) return;
-    const text = pendingText;
-    try {
-      await navigator.clipboard.writeText(text);
-      showCopied(text);
-    } catch (err) {
-      const helper = document.createElement('textarea');
-      helper.value = text;
-      document.body.appendChild(helper);
-      helper.select();
-      const done = document.execCommand('copy');
-      helper.remove();
-      if (done) showCopied(text);
-      else setStatus('복사 실패', 'err');
-    }
-  });
-
   /* PMKN 한 프레임에서 읽힌 QR들 처리. 화면 중앙에 가장 가까운 QR의 묶음만 복사 대상으로 봄 */
   const handleCodes = (codes, frameW, frameH) => {
     let nearest = null;
     for (const code of codes) {
       const part = QRX.parse(code.text);
       if (!part) continue;
+      /* NOTE 방금 복사한 묶음이 화면에 남아 있는 동안은 다시 모으지 않음 */
+      if (copiedSids.has(part.sid) && Date.now() - copiedSids.get(part.sid) < RECOPY_QUIET_MS) continue;
       const session = addPart(part);
       if (!session) { setStatus('읽기 오류 — 다시 비춰줘', 'err'); continue; }
       const dist = Math.hypot(code.cx - frameW / 2, code.cy - frameH / 2);
@@ -269,9 +273,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     if (!nearest) return;
     const session = nearest.session;
     if (session.text === null) {
-      /* NOTE 다음 묶음을 모으기 시작하면 '처음 상태로 복귀' 예약은 취소 */
+      /* NOTE 다음 묶음을 모으기 시작하면 '복사 완료 → 초기 상태' 예약은 취소(모으던 진행을 잃지 않도록) */
       clearTimeout(resetTimer);
       resetTimer = null;
+      pendingText = null;
+      copyBtn.hidden = true;
       previewEl.textContent = '';
       setStatus(`수집 중 ${session.have}/${session.total}`, '');
       return;
@@ -298,6 +304,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     const scale = Math.min(1, FALLBACK_MAX_SIDE / Math.max(video.videoWidth, video.videoHeight));
     const width = Math.round(video.videoWidth * scale);
     const height = Math.round(video.videoHeight * scale);
+    if (width <= 0 || height <= 0) return [];
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
     ctx.drawImage(video, 0, 0, width, height);
     const image = ctx.getImageData(0, 0, width, height);
@@ -311,52 +318,142 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
     }];
   };
 
-  const loop = async () => {
-    if (!document.hidden && video.readyState >= 2 && video.videoWidth > 0) {
-      try {
-        let codes;
-        if (detector) {
-          try {
-            codes = await scanWithNative();
-          } catch (err) {
-            /* NOTE 기기 내장 인식기가 실패하면 이후로는 jsQR만 사용 */
-            detector = null;
-            codes = scanWithJsQr();
-          }
-        } else {
-          codes = scanWithJsQr();
-        }
-        handleCodes(codes, video.videoWidth, video.videoHeight);
-      } catch (err) { /* NOTE 프레임 한 장 실패는 무시하고 다음 프레임으로 */ }
+  const readFrame = async () => {
+    if (!detector) return scanWithJsQr();
+    try {
+      const codes = await withTimeout(scanWithNative(), FRAME_TIMEOUT_MS);
+      nativeTimeouts = 0;
+      return codes;
+    } catch (err) {
+      /* NOTE 기기 내장 인식기가 오류/응답 없음이면 이 프레임은 jsQR로 처리.
+         계속 응답이 없으면 이후로는 jsQR만 사용 */
+      if (++nativeTimeouts >= 3) { detector = null; nativeTimeouts = 0; }
+      return scanWithJsQr();
     }
-    setTimeout(loop, detector ? 60 : 30);
+  };
+
+  const ensurePlaying = () => {
+    if (!stream) return;
+    if (!video.paused && video.readyState >= 2) return;
+    const played = video.play();
+    if (played && played.catch) played.catch(() => { /* NOTE 자동재생이 막히면 '카메라 시작' 버튼으로 안내 */ });
+  };
+
+  const stopStream = () => {
+    if (stream) {
+      for (const track of stream.getTracks()) { try { track.stop(); } catch (err) { /* 이미 끝난 트랙 */ } }
+      stream = null;
+    }
+    video.srcObject = null;
   };
 
   const keepAwake = async () => {
-    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) { /* HIT 화면 꺼짐 방지는 선택 기능 */ }
+    try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (err) { /* 화면 꺼짐 방지는 선택 기능 */ }
+  };
+
+  const startLoop = () => {
+    const generation = ++scanGeneration;
+    const step = async () => {
+      if (generation !== scanGeneration) return;   /* NOTE 초기 상태로 되돌리면 이 루프는 여기서 끝 */
+      checkCameraAlive();
+      if (!document.hidden && video.readyState >= 2 && video.videoWidth > 0) {
+        if (video.paused) ensurePlaying();
+        try {
+          const codes = await readFrame();
+          if (generation !== scanGeneration) return;
+          if (!document.hidden) {
+            lastFrameAt = Date.now();
+            handleCodes(codes, video.videoWidth, video.videoHeight);
+          }
+        } catch (err) { /* NOTE 프레임 한 장 실패는 무시하고 다음 프레임으로 */ }
+      }
+      setTimeout(step, detector ? 60 : 30);
+    };
+    step();
+  };
+
+  /* NOTE 한동안 프레임을 못 읽었으면(=미리보기가 멈춘 것 같으면) 카메라를 스스로 다시 연다.
+     권한이 거부된 경우(스트림 없음·시작 버튼 표시)에는 다시 요청하지 않음 */
+  const checkCameraAlive = () => {
+    if (document.hidden || starting || !stream || !startBtn.hidden) return;
+    if (Date.now() - lastFrameAt < FRAME_STALE_MS) return;
+    if (Date.now() - lastRestartAt < RESTART_MIN_GAP_MS) return;
+    lastRestartAt = Date.now();
+    setStatus(STATUS_INIT, '');
+    startCamera();
   };
 
   const startCamera = async () => {
+    if (starting) return;
+    starting = true;
     startBtn.hidden = true;
+    /* NOTE 이전 스트림의 트랙을 닫지 않고 다시 열면 안드로이드에서 카메라를 못 여는 경우가 있어 먼저 정리 */
+    stopStream();
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
       });
       video.srcObject = stream;
-      await video.play();
+      try { await video.play(); } catch (err) { /* NOTE 첫 재생이 막히면 탭으로 시작 */ }
       const track = stream.getVideoTracks()[0];
       const caps = track.getCapabilities ? track.getCapabilities() : {};
       if (caps.focusMode && caps.focusMode.includes('continuous')) {
         track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
       }
-      setStatus('QR을 비춰줘', '');
+      lastFrameAt = Date.now();
+      setStatus(STATUS_READY, '');
       keepAwake();
     } catch (err) {
       setStatus(`카메라를 열 수 없음 (${err.name})`, 'err');
       startBtn.hidden = false;
+    } finally {
+      starting = false;
     }
   };
+
+  /* PMKN 앱을 처음 열었을 때와 같은 상태로 되돌림.
+     모든 스캔 상태를 비우고, 카메라를 다시 열고(살아 있으면 그대로 사용), 스캔 루프도 새로 시작 */
+  const resetToInitial = () => {
+    clearTimeout(resetTimer);
+    resetTimer = null;
+    scanGeneration++;            /* NOTE 돌고 있던 루프는 다음 차례에서 멈춤 */
+    sessions.clear();
+    pendingText = null;
+    previewEl.textContent = '';
+    copyBtn.hidden = true;
+    const track = stream ? stream.getVideoTracks()[0] : null;
+    const alive = track && track.readyState === 'live' && !document.hidden && Date.now() - lastFrameAt < FRAME_STALE_MS;
+    if (alive) {
+      ensurePlaying();
+      setStatus(STATUS_READY, '');
+    } else if (document.hidden) {
+      /* NOTE 화면이 가려진 동안에는 카메라를 새로 열지 않고, 돌아올 때(visibilitychange) 연다 */
+      setStatus(STATUS_INIT, '');
+    } else {
+      setStatus(STATUS_INIT, '');
+      startCamera();             /* NOTE 첫 진입과 같은 경로로 카메라부터 다시 */
+    }
+    startLoop();
+  };
+
+  copyBtn.addEventListener('click', async () => {
+    if (pendingText === null) return;
+    const text = pendingText;
+    try {
+      await withTimeout(navigator.clipboard.writeText(text), COPY_TIMEOUT_MS);
+      showCopied(text);
+    } catch (err) {
+      const helper = document.createElement('textarea');
+      helper.value = text;
+      document.body.appendChild(helper);
+      helper.select();
+      const done = document.execCommand('copy');
+      helper.remove();
+      if (done) showCopied(text);
+      else setStatus('복사 실패', 'err');
+    }
+  });
 
   startBtn.addEventListener('click', startCamera);
 
@@ -364,9 +461,13 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) return;
     const track = stream ? stream.getVideoTracks()[0] : null;
-    if (!track || track.readyState === 'ended') startCamera();
-    else keepAwake();
+    if (!track || track.readyState !== 'live') startCamera();
+    else ensurePlaying();
+    keepAwake();
   });
+
+  /* NOTE 화면이 멈춰 보이면(프레임이 끊기면) 카메라를 스스로 다시 연다 */
+  video.addEventListener('pause', () => { if (!document.hidden) ensurePlaying(); });
 
   const init = async () => {
     /* PMKN 안드로이드 크롬 내장 인식기(BarcodeDetector)가 있으면 그걸 쓰고, 없으면 jsQR로 대체 */
@@ -377,7 +478,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = QRX;
       } catch (err) { detector = null; }
     }
     await startCamera();
-    loop();
+    startLoop();
   };
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
